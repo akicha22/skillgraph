@@ -114,8 +114,6 @@ The demo walkthrough takes you through:
 6. Adding candidates to a shortlist with private notes.
 7. Exploring daily practice, profiles and opportunities.
 
-**[Open the full demo walkthrough](DEMO.md)**
-
 ## Tech stack
 
 I chose a stack that lets the frontend and backend stay separate, while keeping local development straightforward.
@@ -335,7 +333,6 @@ skillgraph/
 │       ├── tests/          # Backend tests
 │       └── utils/          # Shared server utilities
 │
-├── DEMO.md                 # Step-by-step demo walkthrough
 ├── CLAUDE.md               # Project conventions and development rules
 ├── package.json
 └── package-lock.json
