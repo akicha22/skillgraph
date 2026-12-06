@@ -44,8 +44,14 @@ const demoUsers = [
 ];
 
 async function main() {
-  if (process.env.NODE_ENV === "production") {
-    throw new Error("Refusing to seed demo accounts in production");
+  // A hosted demo needs these accounts, so seeding is opt-in there: the same flag that shows the
+  // demo login buttons (VITE_ENABLE_DEMO_LOGIN) or ALLOW_DEMO_SEED enables it. Plain production
+  // stays refused, so a real deployment cannot pick up demo accounts by accident.
+  const demoSite = process.env.ALLOW_DEMO_SEED === "true" || process.env.VITE_ENABLE_DEMO_LOGIN === "true";
+  if (process.env.NODE_ENV === "production" && !demoSite) {
+    throw new Error(
+      "Refusing to seed demo accounts in production. Set ALLOW_DEMO_SEED=true (or VITE_ENABLE_DEMO_LOGIN=true) for a demo deployment.",
+    );
   }
 
   const passwordHash = await hashPassword(DEMO_PASSWORD);
