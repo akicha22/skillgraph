@@ -2,6 +2,8 @@
 
 ### Don't just tell employers what you know. Show them what you can do.
 
+**Live demo:** https://skillgraph-lnqt.onrender.com — on the login page, pick **Demo recruiter** or **Demo candidate** and sign in. On free hosting the first load can take about a minute, and demo data resets when the server restarts.
+
 [![GitHub Stars](https://img.shields.io/github/stars/akicha22/skillgraph?style=flat-square)](https://github.com/akicha22/skillgraph/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/akicha22/skillgraph?style=flat-square)](https://github.com/akicha22/skillgraph/network)
 ![React](https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black)
@@ -231,6 +233,38 @@ That's it.
 | API health check | http://localhost:4000/api/health |
 
 Open the frontend in your browser. The development login page includes a demo-account option.
+
+## Deploy to Render
+
+SkillGraph runs as a single Render Web Service: Express serves the API and, in production, the built client from `client/dist`.
+
+| Setting | Value |
+|---|---|
+| Build command | `npm ci --include=dev && npm exec -w server -- prisma generate && npm run build -w client` |
+| Start command | `npm exec -w server -- prisma migrate deploy && npm run db:seed -w server && npm run start -w server` |
+| Health check path | `/api/health` |
+
+`--include=dev` is required: with `NODE_ENV=production`, npm skips devDependencies such as Vite, TypeScript and `tsx`, which the build and start commands need.
+
+### Environment variables
+
+| Variable | Value |
+|---|---|
+| `NODE_VERSION` | `22.12.0` |
+| `NODE_ENV` | `production` |
+| `DATABASE_URL` | `file:./dev.db` |
+| `JWT_SECRET` | A random value, generated in the dashboard (16+ characters) |
+| `AI_PROVIDER` | `template` |
+| `VITE_ENABLE_DEMO_LOGIN` | `true` — shows the demo sign-in buttons; read when the client is built |
+| `ALLOW_DEMO_SEED` | `true` — lets the seed create demo accounts in production |
+| `CORS_ORIGIN` | Your service URL, for example `https://skillgraph.onrender.com` |
+
+Add `CORS_ORIGIN` after the first deploy, once Render has shown you the service URL, then redeploy. It must match the browser's origin exactly, so **do not add a trailing slash**. Browsers send `Origin: https://skillgraph.onrender.com`, which is a different string from `https://skillgraph.onrender.com/`; a mismatch is rejected as a cross-origin request and sign-in fails.
+
+### Free-plan caveats
+
+- The service sleeps after roughly 15 minutes without traffic. The first request afterwards wakes it and can take about a minute.
+- The filesystem is ephemeral, so the SQLite database is recreated on every deploy and restart. The start command re-runs the migrations and the seed, so the demo accounts and data come back, but changes made in the demo are not kept.
 
 ## Demo accounts
 
