@@ -1,3 +1,6 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { env } from "./env";
 import express from "express";
 import cors from "cors";
@@ -61,4 +64,24 @@ app.use("/api/recruiter", recruiterGuardRouter);
 app.use("/api", (_req, res) => {
   res.status(404).json({ error: "Not found" });
 });
+
+// Serve the built SPA from this same process whenever a build exists, so http://localhost:4000
+// works with plain `npm run dev -w server` too. Without a build nothing is registered here, which
+// keeps /api-only behaviour (tests never build the client).
+const clientDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../client/dist");
+const clientIndex = path.join(clientDist, "index.html");
+
+if (existsSync(clientIndex)) {
+  app.use(express.static(clientDist));
+  // Client-side routes fall back to the SPA shell; /api is deliberately excluded.
+  app.use((req, res, next) => {
+    if (req.method !== "GET" || req.path.startsWith("/api")) return next();
+    res.sendFile(clientIndex);
+  });
+} else if (env.NODE_ENV === "production") {
+  console.warn(
+    `[skillgraph] client/dist is missing (looked for ${clientIndex}). Serving the API only; run "npm run build -w client" to serve the app.`,
+  );
+}
+
 app.use(errorHandler);
