@@ -196,6 +196,7 @@ model AssessmentAttempt {
   shortlistEntries ShortlistEntry[]
   followUps    AttemptFollowUp[]
   events       AttemptEvent[]
+  days         AttemptDay[]
 
   // One attempt per candidate per version keeps answers from splitting across duplicates.
   @@unique([versionId, candidateId])
@@ -367,4 +368,17 @@ model AuditLog {
 
   @@index([entityType, entityId])
   @@index([actorId])
+}
+
+// One candidate's day within a WORK_PERIOD attempt. A day with no row has never been opened.
+model AttemptDay {
+  id          String            @id @default(cuid())
+  attemptId   String
+  dayNumber   Int
+  openedAt    DateTime          @default(now())
+  submittedAt DateTime?
+  attempt     AssessmentAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+
+  @@unique([attemptId, dayNumber])
+  @@index([attemptId])
 }
