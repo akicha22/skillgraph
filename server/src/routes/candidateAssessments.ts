@@ -87,11 +87,16 @@ candidateAssessmentsRouter.get(
       return;
     }
 
-    const started =
-      (await prisma.assessmentAttempt.count({
-        where: { versionId: version.id, candidateId: currentUser(res).id },
-      })) > 0;
+    // The candidate's own attempt, with the days it has opened, so only those days are shown.
+    const attempt = await prisma.assessmentAttempt.findUnique({
+      where: {
+        versionId_candidateId: { versionId: version.id, candidateId: currentUser(res).id },
+      },
+      select: { id: true, days: { select: { dayNumber: true }, orderBy: { dayNumber: "asc" } } },
+    });
+    const started = attempt !== null;
+    const openDays = attempt ? attempt.days.map((day) => day.dayNumber) : [];
 
-    res.json(serializeCandidateVersion(version, started));
+    res.json(serializeCandidateVersion(version, started, openDays));
   }),
 );

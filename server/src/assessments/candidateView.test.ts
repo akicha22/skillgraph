@@ -112,3 +112,124 @@ describe("serializeCandidateVersion — privacy", () => {
     assert.deepEqual(serializeCandidateVersion(broken, true).tasks[0].publicData, {});
   });
 });
+
+// A WORK_PERIOD version: one task per day, each day marked so a leak is easy to spot.
+function workPeriodTask(dayNumber: number | null) {
+  const tag = dayNumber === null ? "NODAY" : `DAY${dayNumber}`;
+  return {
+    id: `task_${tag}`,
+    position: dayNumber ?? 9,
+    type: "STRUCTURED_RESPONSE",
+    dayNumber,
+    title: `TITLE_${tag}_MARKER`,
+    prompt: `PROMPT_${tag}_MARKER`,
+    marks: 20,
+    timeMinutes: 60,
+    publicData: JSON.stringify({ data: `DATA_${tag}_MARKER` }),
+    privateData: JSON.stringify({ answerKey: `KEY_${tag}_MARKER` }),
+    skill: { name: "Negotiation" },
+    rubric: [
+      {
+        position: 0,
+        name: `CRITERION_${tag}`,
+        description: `RUBRIC_${tag}_MARKER`,
+        maxMarks: 20,
+        privateGuidance: `GUIDANCE_${tag}_MARKER`,
+      },
+    ],
+  };
+}
+
+const workPeriodVersion = {
+  format: "WORK_PERIOD",
+  title: "Five-day operations trial",
+  description: "One task each day for five days.",
+  jobContext: "You are joining a small trading team for a week.",
+  candidateInstructions: "Work on one day at a time. AI assistants are not allowed.",
+  targetLevel: "JUNIOR",
+  difficulty: "INTERMEDIATE",
+  aiPolicy: "NOT_ALLOWED",
+  durationMinutes: 300,
+  assessment: { jobTitle: "Operations Associate", companyName: "Northline Trading" },
+  tasks: [
+    workPeriodTask(1),
+    workPeriodTask(2),
+    workPeriodTask(3),
+    workPeriodTask(4),
+    workPeriodTask(5),
+    workPeriodTask(null),
+  ],
+};
+
+describe("serializeCandidateVersion — a WORK_PERIOD attempt", () => {
+  it("reports the format and each task's day", () => {
+    const view = serializeCandidateVersion(workPeriodVersion, true, [1]);
+    assert.equal(view.format, "WORK_PERIOD");
+    assert.deepEqual(
+      view.tasks.map((task) => task.dayNumber),
+      [1, 2, 3, 4, 5, null],
+    );
+  });
+
+  it("reveals nothing before the candidate starts", () => {
+    const view = serializeCandidateVersion(workPeriodVersion, false, [1, 2, 3, 4, 5]);
+    assert.equal(view.started, false);
+    for (const task of view.tasks) {
+      assert.equal(task.title, null);
+      assert.equal(task.prompt, null);
+      assert.deepEqual(task.publicData, {});
+      assert.deepEqual(task.rubric, []);
+    }
+  });
+
+  it("reveals day 1 only while day 1 is open", () => {
+    const view = serializeCandidateVersion(workPeriodVersion, true, [1]);
+    assert.equal(view.tasks[0].title, "TITLE_DAY1_MARKER");
+    assert.equal(view.tasks[0].prompt, "PROMPT_DAY1_MARKER");
+    assert.deepEqual(view.tasks[0].publicData, { data: "DATA_DAY1_MARKER" });
+    assert.equal(view.tasks[0].rubric[0].description, "RUBRIC_DAY1_MARKER");
+
+    for (const task of view.tasks.slice(1)) {
+      assert.equal(task.title, null);
+      assert.equal(task.prompt, null);
+      assert.deepEqual(task.publicData, {});
+      assert.deepEqual(task.rubric, []);
+      // The topic-only fields are still there so the candidate sees the plan.
+      assert.equal(typeof task.skillName, "string");
+      assert.equal(task.marks, 20);
+      assert.equal(task.timeMinutes, 60);
+    }
+  });
+
+  it("reveals days 1 and 2 once both are open", () => {
+    const view = serializeCandidateVersion(workPeriodVersion, true, [1, 2]);
+    assert.equal(view.tasks[0].prompt, "PROMPT_DAY1_MARKER");
+    assert.equal(view.tasks[1].prompt, "PROMPT_DAY2_MARKER");
+    assert.deepEqual(view.tasks[1].publicData, { data: "DATA_DAY2_MARKER" });
+    assert.equal(view.tasks[1].rubric[0].description, "RUBRIC_DAY2_MARKER");
+    assert.equal(view.tasks[2].prompt, null);
+    assert.deepEqual(view.tasks[2].rubric, []);
+  });
+
+  it("never reveals a task with no day number, even if 1 to 5 are open", () => {
+    const view = serializeCandidateVersion(workPeriodVersion, true, [1, 2, 3, 4, 5]);
+    const last = view.tasks[view.tasks.length - 1];
+    assert.equal(last.dayNumber, null);
+    assert.equal(last.title, null);
+    assert.equal(last.prompt, null);
+    assert.deepEqual(last.publicData, {});
+    assert.deepEqual(last.rubric, []);
+  });
+
+  it("never carries private material or an unopened day's question", () => {
+    const json = JSON.stringify(serializeCandidateVersion(workPeriodVersion, true, [1]));
+    for (const forbidden of ["privateData", "privateGuidance", "KEY_DAY1_MARKER", "GUIDANCE_DAY1_MARKER"]) {
+      assert.equal(json.includes(forbidden), false, `${forbidden} must not reach the candidate`);
+    }
+    for (const day of [2, 3, 4, 5]) {
+      for (const tag of [`PROMPT_DAY${day}_MARKER`, `DATA_DAY${day}_MARKER`, `RUBRIC_DAY${day}_MARKER`, `TITLE_DAY${day}_MARKER`]) {
+        assert.equal(json.includes(tag), false, `${tag} belongs to a day that is not open`);
+      }
+    }
+  });
+});

@@ -2,6 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { formatZodIssues } from "../auth/schemas";
 import { buildFollowUpQuestions } from "../assessments/followUps";
+import { currentDay, getDayStates } from "../assessments/workPeriod";
 import {
   attemptEventBatchSchema,
   buildAnswerSavedMetadata,
@@ -43,6 +44,11 @@ function findAttempt(attemptId: string, candidateId: string) {
       startedAt: true,
       submittedAt: true,
       reviewedAt: true,
+      // The days this attempt has opened, so the page knows which day is open and which are done.
+      days: {
+        orderBy: { dayNumber: "asc" },
+        select: { dayNumber: true, openedAt: true, submittedAt: true },
+      },
       responses: {
         orderBy: { savedAt: "asc" },
         select: { taskId: true, answer: true, savedAt: true },
@@ -50,6 +56,7 @@ function findAttempt(attemptId: string, candidateId: string) {
       criterionScores: { select: { criterionId: true, marks: true } },
       version: {
         select: {
+          format: true,
           tasks: {
             orderBy: { position: "asc" },
             select: {
@@ -114,9 +121,24 @@ function buildResult(attempt: AttemptRecord) {
 
 /** The attempt's own fields, its saved answers, and its result once it is submitted. */
 function serializeAttempt(attempt: AttemptRecord) {
+  const isWorkPeriod = attempt.version.format === "WORK_PERIOD";
+  const states = isWorkPeriod ? getDayStates(attempt.days) : [];
+
   return {
     id: attempt.id,
     versionId: attempt.versionId,
+    format: attempt.version.format,
+    // EXAM attempts have no days, so both day fields stay empty for them.
+    currentDay: isWorkPeriod ? currentDay(attempt.days) : null,
+    days: states.map(({ dayNumber, state }) => {
+      const row = attempt.days.find((day) => day.dayNumber === dayNumber);
+      return {
+        dayNumber,
+        state,
+        openedAt: row?.openedAt ?? null,
+        submittedAt: row?.submittedAt ?? null,
+      };
+    }),
     status: attempt.status,
     startedAt: attempt.startedAt,
     submittedAt: attempt.submittedAt,
@@ -136,6 +158,18 @@ async function attemptDetail(attemptId: string, candidateId: string) {
   const attempt = await findAttempt(attemptId, candidateId);
   if (!attempt) throw new Error("Attempt disappeared while it was being read");
   return serializeAttempt(attempt);
+}
+
+/**
+ * Day 1 opens when a WORK_PERIOD attempt starts. The upsert on (attemptId, dayNumber) means a
+ * second start, or a race between two tabs, still leaves exactly one day-1 row.
+ */
+async function ensureFirstDay(attemptId: string): Promise<void> {
+  await prisma.attemptDay.upsert({
+    where: { attemptId_dayNumber: { attemptId, dayNumber: 1 } },
+    create: { attemptId, dayNumber: 1 },
+    update: {},
+  });
 }
 
 function isUniqueConstraintError(err: unknown): boolean {
@@ -181,7 +215,7 @@ candidateAttemptsRouter.post(
     const versionId = parsed.data.versionId;
     const version = await prisma.assessmentVersion.findFirst({
       where: { id: versionId, status: "PUBLISHED" },
-      select: { id: true },
+      select: { id: true, format: true },
     });
     if (!version) {
       res.status(404).json({ error: "Assessment not found" });
@@ -191,9 +225,12 @@ candidateAttemptsRouter.post(
     const candidateId = currentUser(res).id;
     const existing = await prisma.assessmentAttempt.findUnique({
       where: { versionId_candidateId: { versionId, candidateId } },
-      select: { id: true },
+      select: { id: true, status: true },
     });
     if (existing) {
+      if (version.format === "WORK_PERIOD" && existing.status === "IN_PROGRESS") {
+        await ensureFirstDay(existing.id);
+      }
       res.json(await attemptDetail(existing.id, candidateId));
       return;
     }
@@ -212,15 +249,21 @@ candidateAttemptsRouter.post(
         data: { versionId, candidateId },
         select: { id: true },
       });
+      if (version.format === "WORK_PERIOD") {
+        await ensureFirstDay(created.id);
+      }
       res.status(200).json(await attemptDetail(created.id, candidateId));
     } catch (err) {
       // Two tabs can start at once; the unique pair means one wins and the other resumes it.
       if (!isUniqueConstraintError(err)) throw err;
       const attempt = await prisma.assessmentAttempt.findUnique({
         where: { versionId_candidateId: { versionId, candidateId } },
-        select: { id: true },
+        select: { id: true, status: true },
       });
       if (!attempt) throw err;
+      if (version.format === "WORK_PERIOD" && attempt.status === "IN_PROGRESS") {
+        await ensureFirstDay(attempt.id);
+      }
       res.json(await attemptDetail(attempt.id, candidateId));
     }
   }),

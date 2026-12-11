@@ -5,9 +5,13 @@
  * the recruiter's brief are not part of CandidateVersionRecord, so they cannot be spread into the
  * view by accident. Until the candidate starts, each task is described by its topic alone — title,
  * prompt, data and criteria stay on the server so a question cannot be read before it is taken.
+ *
+ * A WORK_PERIOD attempt also stays closed per day: a task is only shown once its own day is open.
  */
 
 export type CandidateVersionRecord = {
+  /** EXAM or WORK_PERIOD. A record without it is treated as EXAM. */
+  format?: string;
   title: string;
   description: string;
   jobContext: string;
@@ -21,6 +25,8 @@ export type CandidateVersionRecord = {
     id: string;
     position: number;
     type: string;
+    /** 1 to 5 for a WORK_PERIOD task; null or missing for an EXAM task. */
+    dayNumber?: number | null;
     title: string;
     prompt: string;
     marks: number;
@@ -42,8 +48,31 @@ function parseData(value: string): Record<string, unknown> {
   }
 }
 
-export function serializeCandidateVersion(version: CandidateVersionRecord, started: boolean) {
+/**
+ * True when this task may be shown: always for EXAM once started; for WORK_PERIOD only when the
+ * task has a day number and that day is open. A task with no day number is never revealed.
+ */
+function isRevealed(
+  format: string,
+  task: CandidateVersionRecord["tasks"][number],
+  started: boolean,
+  openDays: readonly number[],
+): boolean {
+  if (!started) return false;
+  if (format !== "WORK_PERIOD") return true;
+  const dayNumber = task.dayNumber ?? null;
+  return dayNumber !== null && openDays.includes(dayNumber);
+}
+
+export function serializeCandidateVersion(
+  version: CandidateVersionRecord,
+  started: boolean,
+  openDays: readonly number[] = [],
+) {
+  const format = version.format ?? "EXAM";
+
   return {
+    format,
     title: version.title,
     description: version.description,
     jobContext: version.jobContext,
@@ -57,24 +86,28 @@ export function serializeCandidateVersion(version: CandidateVersionRecord, start
       companyName: version.assessment.companyName,
     },
     started,
-    tasks: version.tasks.map((task) => ({
-      id: task.id,
-      position: task.position,
-      type: task.type,
-      skillName: task.skill.name,
-      marks: task.marks,
-      timeMinutes: task.timeMinutes,
-      title: started ? task.title : null,
-      prompt: started ? task.prompt : null,
-      publicData: started ? parseData(task.publicData) : {},
-      rubric: started
-        ? task.rubric.map((criterion) => ({
-            position: criterion.position,
-            name: criterion.name,
-            description: criterion.description,
-            maxMarks: criterion.maxMarks,
-          }))
-        : [],
-    })),
+    tasks: version.tasks.map((task) => {
+      const revealed = isRevealed(format, task, started, openDays);
+      return {
+        id: task.id,
+        position: task.position,
+        type: task.type,
+        dayNumber: task.dayNumber ?? null,
+        skillName: task.skill.name,
+        marks: task.marks,
+        timeMinutes: task.timeMinutes,
+        title: revealed ? task.title : null,
+        prompt: revealed ? task.prompt : null,
+        publicData: revealed ? parseData(task.publicData) : {},
+        rubric: revealed
+          ? task.rubric.map((criterion) => ({
+              position: criterion.position,
+              name: criterion.name,
+              description: criterion.description,
+              maxMarks: criterion.maxMarks,
+            }))
+          : [],
+      };
+    }),
   };
 }
