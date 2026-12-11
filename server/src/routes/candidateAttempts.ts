@@ -2,11 +2,13 @@ import { Router } from "express";
 import { z } from "zod";
 import { formatZodIssues } from "../auth/schemas";
 import { buildFollowUpQuestions } from "../assessments/followUps";
+import { WORK_PERIOD_DAYS } from "../assessments/constants";
 import { currentDay, getDayStates } from "../assessments/workPeriod";
 import {
   attemptEventBatchSchema,
   buildAnswerSavedMetadata,
   type AttemptEventType,
+  type ServerEventType,
 } from "../assessments/attemptEvents";
 import { prisma } from "../db";
 import { currentUser, requireAuth, requireRole } from "../middleware/auth";
@@ -179,7 +181,7 @@ function isUniqueConstraintError(err: unknown): boolean {
 type AttemptEventInput = {
   attemptId: string;
   taskId?: string;
-  type: AttemptEventType;
+  type: AttemptEventType | ServerEventType;
   metadata?: Record<string, number | string>;
 };
 
@@ -311,10 +313,15 @@ candidateAttemptsRouter.post(
     const candidateId = currentUser(res).id;
     const attempt = await prisma.assessmentAttempt.findFirst({
       where: { id: attemptId, candidateId },
-      select: { id: true },
+      select: { id: true, version: { select: { format: true } } },
     });
     if (!attempt) {
       res.status(404).json({ error: "Attempt not found" });
+      return;
+    }
+    // A work period is closed one day at a time, so the whole-attempt submit does not apply.
+    if (attempt.version.format === "WORK_PERIOD") {
+      res.status(409).json({ error: "Submit each day instead" });
       return;
     }
 
@@ -339,6 +346,95 @@ candidateAttemptsRouter.post(
   }),
 );
 
+// Submits one day of a work period and opens the next day, in one transaction.
+candidateAttemptsRouter.post(
+  "/:attemptId/days/:day/submit",
+  asyncHandler(async (req, res) => {
+    const attemptId = routeParam(req.params.attemptId);
+    const candidateId = currentUser(res).id;
+
+    const dayText = routeParam(req.params.day);
+    const dayNumber = Number(dayText);
+    if (!/^\d+$/.test(dayText) || dayNumber < 1 || dayNumber > WORK_PERIOD_DAYS) {
+      res.status(400).json({ error: `A day must be a whole number from 1 to ${WORK_PERIOD_DAYS}` });
+      return;
+    }
+
+    const attempt = await prisma.assessmentAttempt.findFirst({
+      where: { id: attemptId, candidateId },
+      select: { id: true, status: true, version: { select: { format: true } } },
+    });
+    if (!attempt) {
+      res.status(404).json({ error: "Attempt not found" });
+      return;
+    }
+    if (attempt.version.format !== "WORK_PERIOD") {
+      res.status(409).json({ error: "This assessment has no work days" });
+      return;
+    }
+    if (attempt.status !== "IN_PROGRESS") {
+      res.status(409).json({ error: "This attempt has already been submitted" });
+      return;
+    }
+
+    // One transaction closes the day, opens the next and, on day 5, closes the attempt.
+    const outcome = await prisma.$transaction(async (tx) => {
+      const closed = await tx.attemptDay.updateMany({
+        where: { attemptId: attempt.id, dayNumber, submittedAt: null },
+        data: { submittedAt: new Date() },
+      });
+      if (closed.count === 0) return { kind: "not-open" } as const;
+
+      if (dayNumber < WORK_PERIOD_DAYS) {
+        const nextDayNumber = dayNumber + 1;
+        const alreadyOpen = await tx.attemptDay.findUnique({
+          where: { attemptId_dayNumber: { attemptId: attempt.id, dayNumber: nextDayNumber } },
+          select: { id: true },
+        });
+        await tx.attemptDay.upsert({
+          where: { attemptId_dayNumber: { attemptId: attempt.id, dayNumber: nextDayNumber } },
+          create: { attemptId: attempt.id, dayNumber: nextDayNumber },
+          update: {},
+        });
+        return { kind: "day", nextOpened: alreadyOpen === null } as const;
+      }
+
+      await tx.assessmentAttempt.updateMany({
+        where: { id: attempt.id, status: "IN_PROGRESS" },
+        data: { status: "SUBMITTED", submittedAt: new Date() },
+      });
+      return { kind: "week" } as const;
+    });
+
+    if (outcome.kind === "not-open") {
+      res.status(409).json({ error: "That day is not open" });
+      return;
+    }
+
+    await recordAttemptEvent({
+      attemptId: attempt.id,
+      type: "DAY_SUBMITTED",
+      metadata: { day: dayNumber },
+    });
+    if (outcome.kind === "day" && outcome.nextOpened) {
+      await recordAttemptEvent({
+        attemptId: attempt.id,
+        type: "DAY_OPENED",
+        metadata: { day: dayNumber + 1 },
+      });
+    } else if (outcome.kind === "week") {
+      await recordAttemptEvent({ attemptId: attempt.id, type: "SUBMITTED" });
+    }
+
+    const fresh = await findAttempt(attempt.id, candidateId);
+    if (!fresh) {
+      res.status(404).json({ error: "Attempt not found" });
+      return;
+    }
+    res.json(serializeAttempt(fresh));
+  }),
+);
+
 // Saves one task's answer, replacing any earlier draft of it.
 candidateAttemptsRouter.put(
   "/:attemptId/responses/:taskId",
@@ -352,7 +448,13 @@ candidateAttemptsRouter.put(
     const attemptId = routeParam(req.params.attemptId);
     const attempt = await prisma.assessmentAttempt.findFirst({
       where: { id: attemptId, candidateId: currentUser(res).id },
-      select: { id: true, versionId: true, status: true },
+      select: {
+        id: true,
+        versionId: true,
+        status: true,
+        days: { select: { dayNumber: true, openedAt: true, submittedAt: true } },
+        version: { select: { format: true } },
+      },
     });
     if (!attempt) {
       res.status(404).json({ error: "Attempt not found" });
@@ -367,11 +469,31 @@ candidateAttemptsRouter.put(
     // Only tasks of this attempt's own version can be answered.
     const task = await prisma.assessmentTask.findFirst({
       where: { id: taskId, versionId: attempt.versionId },
-      select: { id: true },
+      select: { id: true, dayNumber: true },
     });
     if (!task) {
       res.status(404).json({ error: "Task not found in this assessment" });
       return;
+    }
+
+    // A work-period answer is only accepted while its own day is open. Checked before any write.
+    if (attempt.version.format === "WORK_PERIOD") {
+      if (task.dayNumber === null) {
+        res.status(409).json({ error: "That task is not part of a work day" });
+        return;
+      }
+      const dayState = getDayStates(attempt.days).find(
+        (day) => day.dayNumber === task.dayNumber,
+      )?.state;
+      if (dayState !== "OPEN") {
+        res.status(409).json({
+          error:
+            dayState === "SUBMITTED"
+              ? "That day has already been submitted"
+              : "That day is not open yet",
+        });
+        return;
+      }
     }
 
     const previous = await prisma.assessmentResponse.findUnique({

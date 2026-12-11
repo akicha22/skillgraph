@@ -20,10 +20,12 @@ const SERVER_DIR = fileURLToPath(new URL("../..", import.meta.url));
 const PASSWORD = "WorkPeriodTest123";
 const RECRUITER_EMAIL = "recruiter@workperiod.test";
 const CANDIDATE_EMAIL = "candidate@workperiod.test";
+const OTHER_CANDIDATE_EMAIL = "candidate.other@workperiod.test";
 
 let server: Server | undefined;
 let baseUrl = "";
 let candidateCookie = "";
+let otherCandidateCookie = "";
 let workPeriodVersionId = "";
 let examVersionId = "";
 
@@ -54,6 +56,21 @@ async function post(path: string, cookie: string, body: unknown) {
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
+async function put(path: string, cookie: string, body: unknown) {
+  const res = await fetch(`${baseUrl}${path}`, {
+    method: "PUT",
+    headers: { "content-type": "application/json", cookie },
+    body: JSON.stringify(body),
+  });
+  return { status: res.status, body: await res.json().catch(() => null) };
+}
+
+function errorOf(body: unknown): string {
+  return typeof body === "object" && body !== null && "error" in body
+    ? String((body as { error: unknown }).error)
+    : "";
+}
+
 type TaskView = { dayNumber: number | null; title: string | null; prompt: string | null };
 type VersionView = { format: string; started: boolean; tasks: TaskView[] };
 type DayView = { dayNumber: number; state: string; openedAt: string | null; submittedAt: string | null };
@@ -63,6 +80,7 @@ type AttemptView = {
   currentDay: number | null;
   days: DayView[];
   status: string;
+  submittedAt: string | null;
 };
 
 /** A published version with the given tasks; every task carries private material. */
@@ -135,6 +153,16 @@ async function dayRowCount(attemptId: string): Promise<number> {
   return prisma.attemptDay.count({ where: { attemptId } });
 }
 
+/** The id of the single task on a given day of the work-period fixture. */
+async function taskForDay(dayNumber: number): Promise<string> {
+  const task = await prisma.assessmentTask.findFirst({
+    where: { versionId: workPeriodVersionId, dayNumber },
+    select: { id: true },
+  });
+  assert.ok(task, `the fixture needs a task on day ${dayNumber}`);
+  return task.id;
+}
+
 before(async () => {
   execSync("npx prisma migrate deploy", {
     cwd: SERVER_DIR,
@@ -150,6 +178,16 @@ before(async () => {
     data: {
       email: CANDIDATE_EMAIL,
       name: "Work Period Candidate",
+      role: "CANDIDATE",
+      passwordHash,
+      consentVersion: "v1",
+      consentAt: new Date("2026-01-01T00:00:00Z"),
+    },
+  });
+  await prisma.user.create({
+    data: {
+      email: OTHER_CANDIDATE_EMAIL,
+      name: "Other Work Period Candidate",
       role: "CANDIDATE",
       passwordHash,
       consentVersion: "v1",
@@ -190,6 +228,7 @@ before(async () => {
   baseUrl = `http://127.0.0.1:${address.port}`;
 
   candidateCookie = await signIn(CANDIDATE_EMAIL);
+  otherCandidateCookie = await signIn(OTHER_CANDIDATE_EMAIL);
 });
 
 after(async () => {
@@ -300,6 +339,151 @@ describe("work-period attempt start and per-day view", () => {
     );
   });
 
+  it("saves a day-1 answer and refuses a day-2 answer", async () => {
+    const day1Task = await taskForDay(1);
+    const day2Task = await taskForDay(2);
+
+    const saved = await put(`/api/candidate/attempts/${attemptId}/responses/${day1Task}`, candidateCookie, {
+      answer: "DAY1 ANSWER",
+    });
+    assert.equal(saved.status, 200);
+    assert.equal((saved.body as { answer: string }).answer, "DAY1 ANSWER");
+
+    const blocked = await put(
+      `/api/candidate/attempts/${attemptId}/responses/${day2Task}`,
+      candidateCookie,
+      { answer: "DAY2 ANSWER" },
+    );
+    assert.equal(blocked.status, 409);
+    assert.match(errorOf(blocked.body), /not open yet/i);
+  });
+
+  it("refuses to submit day 2 before day 1", async () => {
+    const res = await post(`/api/candidate/attempts/${attemptId}/days/2/submit`, candidateCookie, {});
+    assert.equal(res.status, 409);
+    assert.match(errorOf(res.body), /not open/i);
+  });
+
+  it("submits day 1 and opens day 2", async () => {
+    const res = await post(`/api/candidate/attempts/${attemptId}/days/1/submit`, candidateCookie, {});
+    assert.equal(res.status, 200);
+    const body = res.body as AttemptView;
+    assert.equal(body.status, "IN_PROGRESS");
+    assert.equal(body.currentDay, 2);
+    assert.deepEqual(
+      body.days.map((day) => day.state),
+      ["SUBMITTED", "OPEN", "LOCKED", "LOCKED", "LOCKED"],
+    );
+    assert.ok(body.days[0].submittedAt, "day 1 records when it was submitted");
+  });
+
+  it("refuses a second submit of day 1", async () => {
+    const res = await post(`/api/candidate/attempts/${attemptId}/days/1/submit`, candidateCookie, {});
+    assert.equal(res.status, 409);
+  });
+
+  it("refuses a save to the closed day and keeps the stored answer", async () => {
+    const day1Task = await taskForDay(1);
+    const res = await put(
+      `/api/candidate/attempts/${attemptId}/responses/${day1Task}`,
+      candidateCookie,
+      { answer: "LATE OVERWRITE" },
+    );
+    assert.equal(res.status, 409);
+    assert.match(errorOf(res.body), /already been submitted/i);
+
+    const stored = await prisma.assessmentResponse.findUnique({
+      where: { attemptId_taskId: { attemptId, taskId: day1Task } },
+      select: { answer: true },
+    });
+    assert.equal(stored?.answer, "DAY1 ANSWER");
+  });
+
+  it("reveals day 2 and keeps days 3 to 5 closed", async () => {
+    const res = await get(`/api/candidate/assessments/${workPeriodVersionId}`, candidateCookie);
+    assert.equal(res.status, 200);
+    const body = res.body as VersionView;
+    assert.equal(body.tasks[1].prompt, "PROMPT_DAY2_MARKER");
+    for (const task of body.tasks.slice(2)) {
+      assert.equal(task.prompt, null);
+    }
+  });
+
+  it("refuses the whole-attempt submit and leaves the attempt open", async () => {
+    const res = await post(`/api/candidate/attempts/${attemptId}/submit`, candidateCookie, {});
+    assert.equal(res.status, 409);
+    assert.match(errorOf(res.body), /each day/i);
+
+    const stored = await prisma.assessmentAttempt.findUnique({
+      where: { id: attemptId },
+      select: { status: true, submittedAt: true },
+    });
+    assert.equal(stored?.status, "IN_PROGRESS");
+    assert.equal(stored?.submittedAt, null);
+  });
+
+  it("closes the week when day 5 is submitted", async () => {
+    for (let dayNumber = 2; dayNumber <= 5; dayNumber += 1) {
+      const res = await post(
+        `/api/candidate/attempts/${attemptId}/days/${dayNumber}/submit`,
+        candidateCookie,
+        {},
+      );
+      assert.equal(res.status, 200, `day ${dayNumber} should submit`);
+    }
+
+    const read = await get(`/api/candidate/attempts/${attemptId}`, candidateCookie);
+    assert.equal(read.status, 200);
+    const body = read.body as AttemptView;
+    assert.equal(body.status, "SUBMITTED");
+    assert.ok(body.submittedAt, "the attempt records when the week closed");
+    assert.equal(body.currentDay, null);
+    assert.deepEqual(
+      body.days.map((day) => day.state),
+      ["SUBMITTED", "SUBMITTED", "SUBMITTED", "SUBMITTED", "SUBMITTED"],
+    );
+
+    const day5Task = await taskForDay(5);
+    const later = await put(
+      `/api/candidate/attempts/${attemptId}/responses/${day5Task}`,
+      candidateCookie,
+      { answer: "TOO LATE" },
+    );
+    assert.equal(later.status, 409);
+  });
+
+  it("records one day event per day and rejects a client day event", async () => {
+    const events = await prisma.attemptEvent.findMany({
+      where: { attemptId },
+      select: { type: true, metadata: true },
+    });
+    const submittedDays = events
+      .filter((event) => event.type === "DAY_SUBMITTED")
+      .map((event) => JSON.parse(event.metadata ?? "{}") as { day?: number })
+      .map((metadata) => metadata.day);
+    assert.deepEqual(submittedDays.sort(), [1, 2, 3, 4, 5]);
+
+    const openedDays = events
+      .filter((event) => event.type === "DAY_OPENED")
+      .map((event) => JSON.parse(event.metadata ?? "{}") as { day?: number })
+      .map((metadata) => metadata.day);
+    assert.deepEqual(openedDays.sort(), [2, 3, 4, 5]);
+
+    const rejected = await post(`/api/candidate/attempts/${attemptId}/events`, candidateCookie, {
+      events: [{ type: "DAY_SUBMITTED" }],
+    });
+    assert.equal(rejected.status, 400);
+  });
+
+  it("hides this attempt's days from another candidate", async () => {
+    const res = await post(
+      `/api/candidate/attempts/${attemptId}/days/1/submit`,
+      otherCandidateCookie,
+      {},
+    );
+    assert.equal(res.status, 404);
+  });
+
   it("keeps an EXAM attempt unchanged, with no days and every task revealed", async () => {
     const res = await post("/api/candidate/attempts", candidateCookie, {
       versionId: examVersionId,
@@ -320,5 +504,18 @@ describe("work-period attempt start and per-day view", () => {
       assert.equal(task.prompt, "PROMPT_EXAM_MARKER");
       assert.equal(task.dayNumber, null);
     }
+
+    // The whole-attempt submit still closes an exam, and a day submit does not apply to it.
+    const submitted = await post(`/api/candidate/attempts/${body.id}/submit`, candidateCookie, {});
+    assert.equal(submitted.status, 200);
+    assert.equal((submitted.body as AttemptView).status, "SUBMITTED");
+
+    const daySubmit = await post(
+      `/api/candidate/attempts/${body.id}/days/1/submit`,
+      candidateCookie,
+      {},
+    );
+    assert.equal(daySubmit.status, 409);
+    assert.match(errorOf(daySubmit.body), /no work days/i);
   });
 });

@@ -11,6 +11,14 @@ export const EVENT_TYPES = [
 
 export type AttemptEventType = (typeof EVENT_TYPES)[number];
 
+/**
+ * Events the server writes itself. They are intentionally absent from EVENT_TYPES, so the client
+ * batch endpoint rejects them with 400: only the routes may say a day opened or was submitted.
+ */
+export const SERVER_EVENT_TYPES = ["DAY_OPENED", "DAY_SUBMITTED"] as const;
+
+export type ServerEventType = (typeof SERVER_EVENT_TYPES)[number];
+
 const metadataSchema = z
   .record(z.string(), z.union([z.number(), z.string().max(100)]))
   .refine((metadata) => JSON.stringify(metadata).length < 500, {
