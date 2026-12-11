@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import DashboardLayout from "../layouts/DashboardLayout";
 import DataPreview from "../components/DataPreview";
+import WorkPeriodDayBar from "../components/WorkPeriodDayBar";
 import {
   agreeToCandidateConsent,
   getAttemptFollowUps,
@@ -27,6 +28,7 @@ import {
   saveCandidateAnswer,
   startCandidateAttempt,
   submitCandidateAttempt,
+  submitCandidateDay,
 } from "../services/assessments";
 import { ApiError } from "../services/api";
 import {
@@ -38,6 +40,14 @@ import {
   type CandidateAttempt,
   type CandidateFollowUps,
 } from "../types/assessments";
+
+const WORK_PERIOD_DAYS = 5;
+
+/** The day to show for an attempt: the open one, or the last day once the week is complete. */
+function defaultDay(attempt: CandidateAttempt | null): number {
+  if (!attempt || attempt.format !== "WORK_PERIOD") return 1;
+  return attempt.status === "SUBMITTED" ? WORK_PERIOD_DAYS : (attempt.currentDay ?? 1);
+}
 
 export default function CandidateAssessmentPage() {
   const { versionId = "" } = useParams();
@@ -61,6 +71,8 @@ export default function CandidateAssessmentPage() {
   const [reloadingQuestions, setReloadingQuestions] = useState(false);
   // One task is shown at a time; the strip above the slide switches between them.
   const [activeIndex, setActiveIndex] = useState(0);
+  // The work day on show; only tasks of this day are listed and answered.
+  const [selectedDay, setSelectedDay] = useState(1);
   // Follow-up questions open only after submission, and answering them is optional.
   const [followUps, setFollowUps] = useState<CandidateFollowUps | null>(null);
   const [followUpDrafts, setFollowUpDrafts] = useState<Record<string, string>>({});
@@ -73,10 +85,15 @@ export default function CandidateAssessmentPage() {
   const flushPromiseRef = useRef<Promise<void> | null>(null);
   const lastOpenedTaskRef = useRef<string | null>(null);
 
+  const selectedDayTasks =
+    assessment && assessment.format === "WORK_PERIOD"
+      ? assessment.tasks.filter((task) => task.dayNumber === selectedDay)
+      : (assessment?.tasks ?? []);
   const visibleTaskId =
-    assessment && assessment.tasks.length > 0
-      ? assessment.tasks[Math.min(activeIndex, assessment.tasks.length - 1)]?.id
+    selectedDayTasks.length > 0
+      ? selectedDayTasks[Math.min(activeIndex, selectedDayTasks.length - 1)]?.id
       : undefined;
+
   const eventAttempt =
     attemptVersionId === versionId && assessmentVersionId === versionId ? attempt : null;
   const eventAttemptId = eventAttempt?.id ?? null;
@@ -173,6 +190,8 @@ export default function CandidateAssessmentPage() {
       .then(({ attempt: existing }) => {
         if (cancelled) return;
         setAttempt(existing);
+        // The open day is where the candidate works; a finished week opens on its last day.
+        setSelectedDay(defaultDay(existing));
         setDrafts(
           existing
             ? Object.fromEntries(existing.responses.map((row) => [row.taskId, row.answer]))
@@ -261,6 +280,7 @@ export default function CandidateAssessmentPage() {
     try {
       const started = await startCandidateAttempt(versionId);
       setAttempt(started);
+      setSelectedDay(defaultDay(started));
       setDrafts(Object.fromEntries(started.responses.map((row) => [row.taskId, row.answer])));
       setActiveIndex(0);
       // The questions are only sent once an attempt exists, so the page re-reads them now.
@@ -335,6 +355,53 @@ export default function CandidateAssessmentPage() {
     }
   }
 
+  /** Saves the open day's drafts, then submits that day and opens the next one. */
+  async function submitDay() {
+    if (!attempt || attempt.format !== "WORK_PERIOD" || attempt.currentDay === null) return;
+    const day = attempt.currentDay;
+    const savedAnswers = new Map(attempt.responses.map((row) => [row.taskId, row.answer]));
+    setSubmitting(true);
+    setAttemptError(null);
+    try {
+      for (const task of tasks) {
+        if (task.dayNumber !== day) continue;
+        const draft = drafts[task.id] ?? "";
+        if (draft === (savedAnswers.get(task.id) ?? "")) continue;
+        try {
+          const saved = await saveCandidateAnswer(attempt.id, task.id, draft);
+          setAttempt(
+            (prev) =>
+              prev && {
+                ...prev,
+                responses: [...prev.responses.filter((row) => row.taskId !== task.id), saved],
+              },
+          );
+        } catch (err) {
+          setAttemptError(err instanceof Error ? err.message : "Could not save that answer.");
+          return;
+        }
+      }
+
+      // Send queued activity before the day locks; failures are already swallowed.
+      await flushEvents();
+      const submitted = await submitCandidateDay(attempt.id, day);
+      setAttempt(submitted);
+      setSelectedDay(defaultDay(submitted));
+      setActiveIndex(0);
+      setConfirmingSubmit(false);
+      try {
+        // The newly opened day's tasks are only sent once that day is open.
+        setAssessment(await getCandidateAssessment(versionId));
+      } catch {
+        // The day is submitted either way; the page can load the questions again.
+      }
+    } catch (err) {
+      setAttemptError(err instanceof Error ? err.message : "Could not submit this day.");
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function saveAnswer(taskId: string) {
     if (!attempt) return;
     setSavingTaskId(taskId);
@@ -389,9 +456,19 @@ export default function CandidateAssessmentPage() {
   }
 
   const tasks = assessment.tasks;
+  const isWorkPeriod = assessment.format === "WORK_PERIOD";
+  // Only the chosen day's tasks are listed and answered; totals still count every task.
+  const visibleTasks = isWorkPeriod
+    ? tasks.filter((task) => task.dayNumber === selectedDay)
+    : tasks;
   const totalMarks = tasks.reduce((sum, task) => sum + task.marks, 0);
-  const safeIndex = tasks.length > 0 ? Math.min(activeIndex, tasks.length - 1) : 0;
-  const activeTask = tasks[safeIndex] ?? null;
+  const safeIndex = visibleTasks.length > 0 ? Math.min(activeIndex, visibleTasks.length - 1) : 0;
+  const activeTask = visibleTasks[safeIndex] ?? null;
+  const selectedDayState =
+    activeAttempt?.days.find((day) => day.dayNumber === selectedDay)?.state ?? null;
+  const daySubmitted = selectedDayState === "SUBMITTED";
+  const answerLocked = !activeAttempt || activeAttempt.status !== "IN_PROGRESS" || daySubmitted;
+  const submitDayNumber = activeAttempt?.currentDay ?? null;
   const savedTaskIds = new Set(
     (activeAttempt?.responses ?? [])
       .filter((response) => response.answer.trim().length > 0)
@@ -431,6 +508,8 @@ export default function CandidateAssessmentPage() {
                 <Badge tone="danger" className="items-center gap-1.5"><AlertTriangle aria-hidden="true" className="size-4" /> Attempt action failed</Badge>
               ) : activeAttempt.status === "SUBMITTED" ? (
                 <Badge tone="success" className="items-center gap-1.5"><CircleCheck aria-hidden="true" className="size-4" /> Submitted</Badge>
+              ) : activeAttempt.format === "WORK_PERIOD" ? (
+                <Badge tone="brand" className="items-center gap-1.5 tabular-nums"><Clock aria-hidden="true" className="size-4" /> Day {activeAttempt.currentDay ?? 1} of {WORK_PERIOD_DAYS}</Badge>
               ) : savedCount > 0 ? (
                 <Badge tone="success" className="items-center gap-1.5 tabular-nums"><CircleCheck aria-hidden="true" className="size-4" /> {savedCount} of {tasks.length} tasks saved</Badge>
               ) : (
@@ -539,6 +618,11 @@ export default function CandidateAssessmentPage() {
               These are the topics. The tasks themselves open when you start, so you are not reading
               questions before you are ready.
             </p>
+            {isWorkPeriod && (
+              <p className="mt-1 text-sm text-slate-600">
+                Day 1 opens when you start. Each next day opens when you submit the one before it.
+              </p>
+            )}
             <ol className="mt-4 divide-y divide-slate-100">
               {tasks.map((task, index) => (
                 <li
@@ -554,6 +638,9 @@ export default function CandidateAssessmentPage() {
                       <p className="text-xs text-slate-500">
                         {TASK_TYPE_LABELS[task.type] ?? task.type}
                       </p>
+                      {isWorkPeriod && task.dayNumber !== null && (
+                        <p className="text-xs font-medium text-brand-700">Day {task.dayNumber}</p>
+                      )}
                     </div>
                   </div>
                   <p className="text-xs text-slate-600">
@@ -586,11 +673,17 @@ export default function CandidateAssessmentPage() {
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-base font-semibold text-slate-900">
-                  {activeAttempt.status === "IN_PROGRESS" ? "Your attempt" : "Attempt submitted"}
+                  {activeAttempt.status !== "IN_PROGRESS"
+                    ? "Attempt submitted"
+                    : activeAttempt.format === "WORK_PERIOD"
+                      ? `Your work week: Day ${activeAttempt.currentDay ?? 1} of ${WORK_PERIOD_DAYS}`
+                      : "Your attempt"}
                 </h2>
                 <p className="mt-1 max-w-2xl text-sm text-brand-900">
                   {activeAttempt.status === "IN_PROGRESS"
-                    ? "Saved answers are kept if you come back later; nothing is submitted until you submit."
+                    ? activeAttempt.format === "WORK_PERIOD"
+                      ? "Saved answers are kept if you come back later. Each day locks when you submit it."
+                      : "Saved answers are kept if you come back later; nothing is submitted until you submit."
                     : `Your answers are saved and this attempt was submitted${
                         activeAttempt.submittedAt
                           ? ` on ${new Date(activeAttempt.submittedAt).toLocaleString()}`
@@ -606,7 +699,40 @@ export default function CandidateAssessmentPage() {
                 </p>
               </div>
               {activeAttempt.status === "IN_PROGRESS" &&
-                (confirmingSubmit ? (
+                (activeAttempt.format === "WORK_PERIOD" ? (
+                  submitDayNumber === null ? null : confirmingSubmit ? (
+                    <Card className="w-full">
+                      <Alert tone="warning" heading={`Submit Day ${submitDayNumber}?`}>
+                        {submitDayNumber >= WORK_PERIOD_DAYS
+                          ? "This ends your work week and you cannot change anything afterwards."
+                          : `Only saved answers are submitted. Day ${submitDayNumber} will lock and Day ${submitDayNumber + 1} opens.`}
+                      </Alert>
+                      <div className="mt-2 flex items-center gap-2">
+                        <Button
+                          onClick={() => void submitDay()}
+                          disabled={submitting}
+                          variant="primary"
+                        >
+                          {submitting ? "Submitting…" : "Submit and lock"}
+                        </Button>
+                        <Button
+                          onClick={() => setConfirmingSubmit(false)}
+                          disabled={submitting}
+                          variant="secondary"
+                        >
+                          Cancel
+                        </Button>
+                      </div>
+                    </Card>
+                  ) : (
+                    <Button
+                      onClick={() => setConfirmingSubmit(true)}
+                      variant="secondary"
+                    >
+                      Submit Day {submitDayNumber}
+                    </Button>
+                  )
+                ) : confirmingSubmit ? (
                   <Card className="w-full">
                     <Alert tone="warning" heading="Submit this attempt?">
                       Only saved answers are submitted, and answers cannot be changed afterwards.
@@ -730,10 +856,29 @@ export default function CandidateAssessmentPage() {
             </Card>
           )}
 
+          {isWorkPeriod && activeAttempt && (
+            <WorkPeriodDayBar
+              days={activeAttempt.days}
+              selectedDay={selectedDay}
+              onSelect={(day) => {
+                setSelectedDay(day);
+                setActiveIndex(0);
+              }}
+            />
+          )}
+
+          {isWorkPeriod && selectedDayState === "LOCKED" ? (
+            <Card>
+              <h2 className="text-base font-semibold text-slate-900">This day is not open yet</h2>
+              <p className="mt-1 text-sm text-slate-600">
+                Each day opens when the one before it is submitted.
+              </p>
+            </Card>
+          ) : (
           <div className="grid gap-4 lg:grid-cols-[13rem_minmax(0,1fr)]">
             <nav aria-label="Tasks" className="min-w-0 lg:self-start">
               <ol className="flex gap-2 overflow-x-auto p-1 lg:flex-col lg:overflow-visible">
-                {tasks.map((task, index) => {
+                {visibleTasks.map((task, index) => {
                   const isActive = index === safeIndex;
                   return (
                     <li key={task.id} className="shrink-0 lg:shrink">
@@ -779,7 +924,7 @@ export default function CandidateAssessmentPage() {
 
             <Card className="min-w-0 wrap-break-word">
               <p className="text-xs font-semibold uppercase tracking-wide text-brand-600">
-                Task {safeIndex + 1} of {tasks.length}
+                Task {safeIndex + 1} of {visibleTasks.length}
               </p>
               <h2 className="mt-1 text-2xl font-bold leading-tight text-slate-900">
                 {activeTask.title ?? `Task ${safeIndex + 1}`}
@@ -873,10 +1018,17 @@ export default function CandidateAssessmentPage() {
                   Your answer
                 </label>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  {activeAttempt.status === "IN_PROGRESS"
-                    ? "Your text stays here while you switch tasks. Press Save answer to keep it."
-                    : "This attempt is submitted, so the answer is read-only."}
+                  {answerLocked
+                    ? activeAttempt.status !== "IN_PROGRESS"
+                      ? "This attempt is submitted, so the answer is read-only."
+                      : "This day is submitted, so the answer is read-only."
+                    : "Your text stays here while you switch tasks. Press Save answer to keep it."}
                 </p>
+                {daySubmitted && (
+                  <p className="mt-1 text-sm font-medium text-emerald-800">
+                    Day {selectedDay} is submitted and locked.
+                  </p>
+                )}
                 {activeTask.type === "FILE_SUBMISSION" ? (
                   <p className="mt-2 rounded-xl bg-slate-50 p-3 text-sm text-slate-600">
                     File upload answers are not available yet.
@@ -887,7 +1039,7 @@ export default function CandidateAssessmentPage() {
                       id={`answer-${activeTask.id}`}
                       rows={12}
                       value={drafts[activeTask.id] ?? ""}
-                      readOnly={activeAttempt.status !== "IN_PROGRESS"}
+                      readOnly={answerLocked}
                       onChange={(event) =>
                         setDrafts((prev) => ({ ...prev, [activeTask.id]: event.target.value }))
                       }
@@ -905,7 +1057,7 @@ export default function CandidateAssessmentPage() {
                       className="mt-2 min-h-60"
                     />
                     <div className="mt-2 flex flex-wrap items-center gap-3">
-                      {activeAttempt.status === "IN_PROGRESS" && (
+                      {activeAttempt.status === "IN_PROGRESS" && !daySubmitted && (
                         <Button
                           onClick={() => void saveAnswer(activeTask.id)}
                           disabled={savingTaskId === activeTask.id}
@@ -939,12 +1091,12 @@ export default function CandidateAssessmentPage() {
                   Previous
                 </Button>
                 <span className="text-xs text-slate-500">
-                  {safeIndex + 1} / {tasks.length}
+                  {safeIndex + 1} / {visibleTasks.length}
                 </span>
                 <Button
                   type="button"
-                  onClick={() => setActiveIndex(Math.min(tasks.length - 1, safeIndex + 1))}
-                  disabled={safeIndex >= tasks.length - 1}
+                  onClick={() => setActiveIndex(Math.min(visibleTasks.length - 1, safeIndex + 1))}
+                  disabled={safeIndex >= visibleTasks.length - 1}
                   variant="primary"
                 >
                   Next
@@ -953,6 +1105,7 @@ export default function CandidateAssessmentPage() {
               </div>
             </Card>
           </div>
+          )}
         </>
       )}
     </DashboardLayout>

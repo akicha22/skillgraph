@@ -252,6 +252,8 @@ export type CandidateTask = {
   prompt: string | null;
   publicData: Record<string, unknown>;
   rubric: CandidateCriterion[];
+  /** The work day the task belongs to; null for an exam. */
+  dayNumber: number | null;
 };
 
 export type SubmissionSummary = {
@@ -493,6 +495,16 @@ export type CandidateAssessmentList = { assessments: CandidateAssessmentSummary[
 
 export type CandidateAttemptStatus = "IN_PROGRESS" | "SUBMITTED";
 
+export type CandidateAssessmentFormat = "EXAM" | "WORK_PERIOD";
+
+/** One day of a work period: it opens only when the day before it is submitted. */
+export type CandidateAttemptDay = {
+  dayNumber: number;
+  state: "LOCKED" | "OPEN" | "SUBMITTED";
+  openedAt: string | null;
+  submittedAt: string | null;
+};
+
 export type AttemptEventType =
   | "TASK_OPENED"
   | "ANSWER_SAVED"
@@ -541,6 +553,11 @@ export type CandidateAttempt = {
   id: string;
   versionId: string;
   status: CandidateAttemptStatus;
+  format: CandidateAssessmentFormat;
+  /** The day the candidate may edit now; null for an exam and once the week is complete. */
+  currentDay: number | null;
+  /** One entry per work day; empty for an exam. */
+  days: CandidateAttemptDay[];
   startedAt: string;
   submittedAt: string | null;
   reviewedAt: string | null;
@@ -595,6 +612,7 @@ export type CandidateAttemptLookup = { attempt: CandidateAttempt | null };
 export type CandidateAssessmentDetail = {
   /** False until the candidate starts, while only task topics are described. */
   started: boolean;
+  format: CandidateAssessmentFormat;
   title: string;
   description: string;
   jobContext: string;

@@ -295,6 +295,11 @@ export function submitCandidateAttempt(attemptId: string) {
   return api.post<CandidateAttempt>(`/candidate/attempts/${attemptId}/submit`);
 }
 
+/** Submits one work day, which locks it and opens the next one. */
+export function submitCandidateDay(attemptId: string, day: number) {
+  return api.post<CandidateAttempt>(`/candidate/attempts/${attemptId}/days/${day}/submit`);
+}
+
 /** Saves one task's answer, replacing any earlier draft of it. */
 export function saveCandidateAnswer(attemptId: string, taskId: string, answer: string) {
   return api.put<CandidateResponse>(`/candidate/attempts/${attemptId}/responses/${taskId}`, { answer });
