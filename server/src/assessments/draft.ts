@@ -9,6 +9,7 @@
 import { z } from "zod";
 import { AI_POLICIES, DIFFICULTIES, LEVELS, MAX_DURATION, MAX_TASKS, MIN_DURATION } from "./constants";
 import { allocateByWeights } from "./assembler";
+import { validateWorkPeriodTasks } from "./workPeriod";
 
 const text = (min: number, max: number) => z.string().trim().min(min).max(max);
 
@@ -90,6 +91,8 @@ type DraftTask = {
   id: string;
   position: number;
   type: string;
+  /** 1 to 5 for a WORK_PERIOD task; null or missing for an EXAM task. */
+  dayNumber?: number | null;
   title: string;
   prompt: string;
   marks: number;
@@ -106,6 +109,8 @@ export type DraftVersionRecord = {
   assessmentId: string;
   versionNumber: number;
   status: string;
+  /** EXAM or WORK_PERIOD. A record without it is treated as EXAM. */
+  format?: string;
   requirementsText: string;
   title: string;
   description: string;
@@ -436,6 +441,16 @@ export function publishIssues(version: DraftVersionRecord): DraftIssue[] {
     }
   }
 
+  // A work week must cover every day, with every day number in range.
+  if (version.format === "WORK_PERIOD") {
+    const problems = validateWorkPeriodTasks(
+      version.tasks.map((task) => ({ position: task.position, dayNumber: task.dayNumber ?? null })),
+    );
+    for (const problem of problems) {
+      issues.push({ field: "tasks", message: problem });
+    }
+  }
+
   return issues;
 }
 
@@ -443,6 +458,7 @@ export type VersionCopyData = {
   assessmentId: string;
   versionNumber: number;
   status: string;
+  format: string;
   requirementsText: string;
   title: string;
   description: string;
@@ -461,6 +477,7 @@ export type VersionCopyData = {
       position: number;
       type: string;
       skillId: string;
+      dayNumber: number | null;
       title: string;
       prompt: string;
       marks: number;
@@ -487,6 +504,7 @@ export function buildVersionCopy(
     assessmentId: source.assessmentId,
     versionNumber,
     status: "DRAFT",
+    format: source.format ?? "EXAM",
     requirementsText: source.requirementsText,
     title: source.title,
     description: source.description,
@@ -522,6 +540,7 @@ export function buildVersionCopy(
           position,
           type: task.type,
           skillId,
+          dayNumber: task.dayNumber ?? null,
           title: task.title,
           prompt: task.prompt,
           marks: task.marks,
@@ -548,6 +567,7 @@ export type SerializedDraft = {
   assessmentId: string;
   versionNumber: number;
   status: string;
+  format: string;
   editable: boolean;
   requirementsText: string;
   title: string;
@@ -576,6 +596,7 @@ export type SerializedDraft = {
     id: string;
     position: number;
     type: string;
+    dayNumber: number | null;
     skillSlug: string;
     skillName: string;
     title: string;
@@ -602,6 +623,7 @@ export function serializeDraft(version: DraftVersionRecord): SerializedDraft {
     assessmentId: version.assessmentId,
     versionNumber: version.versionNumber,
     status: version.status,
+    format: version.format ?? "EXAM",
     editable: version.status === "DRAFT",
     requirementsText: version.requirementsText,
     title: version.title,
@@ -637,6 +659,7 @@ export function serializeDraft(version: DraftVersionRecord): SerializedDraft {
       id: task.id,
       position: task.position,
       type: task.type,
+      dayNumber: task.dayNumber ?? null,
       skillSlug: task.skill.slug,
       skillName: task.skill.name,
       title: task.title,

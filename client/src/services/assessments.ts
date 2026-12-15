@@ -22,6 +22,8 @@ import type {
   CandidateAttempt,
   CandidateAttemptLookup,
   CandidateResponse,
+  CreateWorkPeriodRequest,
+  CreateWorkPeriodResponse,
   DraftUpdateRequest,
   DraftVersion,
   GenerateRequest,
@@ -35,6 +37,7 @@ import type {
   SubmissionDetail,
   SubmissionList,
   VersionList,
+  WorkPeriodPackSummary,
 } from "../types/assessments";
 
 const BASE = "/recruiter/assessments";
@@ -65,6 +68,16 @@ export function clarifyAssessment(body: {
 /** Generates and stores a new assessment draft (version 1). */
 export function generateAssessment(body: GenerateRequest) {
   return api.post<GenerateResponse>(`${BASE}/generate`, body);
+}
+
+/** The ready-made work-week packs a recruiter can start from. */
+export function listWorkPeriodPacks() {
+  return api.get<{ packs: WorkPeriodPackSummary[] }>(`${BASE}/work-period-packs`);
+}
+
+/** Creates a WORK_PERIOD draft (version 1) from a pack. */
+export function createWorkPeriod(body: CreateWorkPeriodRequest) {
+  return api.post<CreateWorkPeriodResponse>(`${BASE}/work-period`, body);
 }
 
 export function getDraft(assessmentId: string, versionId: string) {

@@ -307,6 +307,19 @@ function DraftView({ assessmentId, versionId }: { assessmentId: string; versionI
     );
   }
 
+  // WORK_PERIOD tasks are fixed: one group per day, in position order.
+  const dayGroups =
+    draft.format === "WORK_PERIOD"
+      ? [...draft.tasks]
+          .sort((a, b) => a.position - b.position)
+          .reduce<{ dayNumber: number; tasks: DraftTask[] }[]>((groups, task) => {
+            const dayNumber = task.dayNumber ?? 0;
+            const last = groups[groups.length - 1];
+            if (last && last.dayNumber === dayNumber) last.tasks.push(task);
+            else groups.push({ dayNumber, tasks: [task] });
+            return groups;
+          }, [])
+      : [];
   const marksOk = draft.totals.marks === 100;
   const weightsOk = draft.totals.weights === 100;
   // Highest marks first; an attempt with nothing marked yet sits at the bottom.
@@ -324,9 +337,16 @@ function DraftView({ assessmentId, versionId }: { assessmentId: string; versionI
             </p>
             <h1 className="mt-1 text-2xl font-semibold text-slate-900">{draft.title}</h1>
             <p className="mt-2 text-sm text-slate-600">{draft.description}</p>
+            {draft.format === "WORK_PERIOD" && (
+              <p className="mt-2 text-sm text-slate-600">
+                Candidates open one day at a time, and each day locks when they submit it. You can edit
+                wording, marks and rubric. Days and tasks are fixed.
+              </p>
+            )}
           </div>
           <div className="flex flex-col items-end gap-2">
             <div className="flex flex-wrap items-center justify-end gap-2">
+              {draft.format === "WORK_PERIOD" && <StatusBadge tone="neutral">Work week</StatusBadge>}
               <StatusBadge tone="neutral">{`Version ${draft.versionNumber}`}</StatusBadge>
               <StatusBadge tone={draft.status === "PUBLISHED" ? "published" : "draft"}>
                 {draft.status === "PUBLISHED" ? "Published" : "Draft"}
@@ -447,9 +467,18 @@ function DraftView({ assessmentId, versionId }: { assessmentId: string; versionI
             </dl>
           </div>
 
-          {draft.tasks.map((task) => (
-            <TaskCard key={task.id} task={task} />
-          ))}
+          {draft.format === "WORK_PERIOD"
+            ? dayGroups.map((group) => (
+                <section key={group.dayNumber} aria-label={`Day ${group.dayNumber}`} className="space-y-4">
+                  <h2 className="text-base font-semibold text-slate-900">Day {group.dayNumber}</h2>
+                  {group.tasks.map((task) => (
+                    <TaskCard key={task.id} task={task} />
+                  ))}
+                </section>
+              ))
+            : draft.tasks.map((task) => (
+                <TaskCard key={task.id} task={task} />
+              ))}
         </section>
         )}
 

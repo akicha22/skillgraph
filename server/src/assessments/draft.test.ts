@@ -122,6 +122,31 @@ const baseVersion: DraftVersionRecord = {
 
 const clone = (): DraftVersionRecord => structuredClone(baseVersion);
 
+/** A complete, valid WORK_PERIOD week: one task on each of days 1 to 5, 20 marks each. */
+function workPeriodVersion(): DraftVersionRecord {
+  const version = clone();
+  version.format = "WORK_PERIOD";
+  const template = baseVersion.tasks[0];
+  version.tasks = [1, 2, 3, 4, 5].map((dayNumber, index) => ({
+    ...structuredClone(template),
+    id: `task_day_${dayNumber}`,
+    position: index,
+    dayNumber,
+    title: `Day ${dayNumber}: Sales Analysis — Retail`,
+    marks: 20,
+    rubric: [
+      {
+        position: 0,
+        name: "Total revenue",
+        description: "Correct total revenue",
+        maxMarks: 20,
+        privateGuidance: "Expected 123456",
+      },
+    ],
+  }));
+  return version;
+}
+
 function taskPatch(task: DraftVersionRecord["tasks"][number], overrides: Partial<TaskPatch> = {}): TaskPatch {
   return {
     id: task.id,
@@ -201,6 +226,16 @@ describe("serializeDraft", () => {
     const draft = serializeDraft(broken);
     assert.deepEqual(draft.tasks[0].publicData, {});
     assert.deepEqual(draft.skills[0].subskills, []);
+  });
+
+  it("sends format and dayNumber, defaulting to EXAM and null", () => {
+    const exam = serializeDraft(baseVersion);
+    assert.equal(exam.format, "EXAM");
+    assert.deepEqual(exam.tasks.map((task) => task.dayNumber), [null, null, null]);
+
+    const week = serializeDraft(workPeriodVersion());
+    assert.equal(week.format, "WORK_PERIOD");
+    assert.deepEqual(week.tasks.map((task) => task.dayNumber), [1, 2, 3, 4, 5]);
   });
 });
 
@@ -446,6 +481,24 @@ describe("publishIssues", () => {
     broken.tasks = [];
     assert.ok(publishIssues(broken).some((issue) => issue.field === "tasks"));
   });
+
+  it("accepts a complete, valid WORK_PERIOD week", () => {
+    assert.deepEqual(publishIssues(workPeriodVersion()), []);
+  });
+
+  it("reports a WORK_PERIOD draft with no task on day 5", () => {
+    const broken = workPeriodVersion();
+    broken.tasks[4].dayNumber = 4;
+    const issues = publishIssues(broken);
+    assert.ok(issues.some((issue) => issue.field === "tasks" && /Day 5/.test(issue.message)));
+  });
+
+  it("leaves an EXAM draft unaffected by the day rules", () => {
+    const exam = clone();
+    exam.format = "EXAM";
+    exam.tasks = exam.tasks.map((task) => ({ ...task, dayNumber: null }));
+    assert.deepEqual(publishIssues(exam), []);
+  });
 });
 
 // ---------- version copy (4D-2) ----------
@@ -484,6 +537,20 @@ describe("buildVersionCopy", () => {
       () => buildVersionCopy(broken, 2),
       (err: unknown) => err instanceof DraftValidationError,
     );
+  });
+
+  it("keeps format and every dayNumber when copying a WORK_PERIOD version", () => {
+    const source = workPeriodVersion();
+    source.status = "PUBLISHED";
+    const copy = buildVersionCopy(source, 2, () => new Date("2026-12-01T00:00:00Z"));
+    assert.equal(copy.format, "WORK_PERIOD");
+    assert.deepEqual(copy.tasks.create.map((task) => task.dayNumber), [1, 2, 3, 4, 5]);
+  });
+
+  it("copies a record without a format or days as an EXAM with no days", () => {
+    const copy = buildVersionCopy(published(), 2, () => new Date("2026-12-01T00:00:00Z"));
+    assert.equal(copy.format, "EXAM");
+    assert.deepEqual(copy.tasks.create.map((task) => task.dayNumber), [null, null, null]);
   });
 });
 

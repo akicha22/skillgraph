@@ -7,6 +7,7 @@ import { useNavigate } from "react-router-dom";
 import { ArrowLeft, Check, Circle, CircleDot, ArrowRight, Scale, Sparkles, Wand2 } from "lucide-react";
 import DashboardLayout from "../layouts/DashboardLayout";
 import SkillPicker from "./SkillPicker";
+import WorkWeekPicker from "./WorkWeekPicker";
 import { useSkillLibrary } from "../hooks/useSkillLibrary";
 import { clarifyAssessment, generateAssessment, parseRequirements } from "../services/assessments";
 import { ApiError } from "../services/api";
@@ -276,6 +277,17 @@ export default function AssessmentWizard() {
       </Card>
 
       {error && <Alert tone="error">{error}</Alert>}
+
+      {step === 1 && (
+        <>
+          <WorkWeekPicker />
+          <div className="flex items-center gap-3 text-xs text-slate-500">
+            <span className="h-px flex-1 bg-slate-200" aria-hidden />
+            <span>or describe the job yourself</span>
+            <span className="h-px flex-1 bg-slate-200" aria-hidden />
+          </div>
+        </>
+      )}
 
       {step === 1 && (
         <Card className="space-y-4">

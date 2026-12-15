@@ -118,6 +118,8 @@ export type DraftTask = {
   prompt: string;
   marks: number;
   timeMinutes: number;
+  /** 1 to 5 for a WORK_PERIOD task; null for an EXAM task. */
+  dayNumber: number | null;
   publicData: Record<string, unknown>;
   privateData: Record<string, unknown>;
   rubric: DraftCriterion[];
@@ -137,6 +139,8 @@ export type DraftVersion = {
   assessmentId: string;
   versionNumber: number;
   status: VersionStatus;
+  /** EXAM or WORK_PERIOD. */
+  format: CandidateAssessmentFormat;
   editable: boolean;
   requirementsText: string;
   title: string;
@@ -157,6 +161,28 @@ export type DraftVersion = {
   skills: DraftSkill[];
   tasks: DraftTask[];
   totals: { marks: number; weights: number; durationMinutes: number; taskCount: number };
+};
+
+/** One ready-made work week a recruiter can start from; never includes prompts or rubric. */
+export type WorkPeriodPackSummary = {
+  id: string;
+  jobTitle: string;
+  title: string;
+  description: string;
+  taskCount: number;
+  days: number;
+  totalMinutes: number;
+};
+
+/** `POST /recruiter/assessments/work-period` — create a WORK_PERIOD draft from a pack. */
+export type CreateWorkPeriodRequest = { packId: string; companyName: string };
+
+export type CreateWorkPeriodResponse = {
+  id: string;
+  versionId: string;
+  versionNumber: number;
+  status: string;
+  format: "WORK_PERIOD";
 };
 
 /** One rubric criterion as the recruiter may rewrite it (no position: the server re-indexes). */

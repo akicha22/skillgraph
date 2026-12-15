@@ -4,7 +4,8 @@ import { formatZodIssues } from "../auth/schemas";
 import { prisma } from "../db";
 import { parseRequirements, warnOnUnknownSlugs } from "../assessments/requirementParser";
 import { clarificationQuestions, mergeClarifications } from "../assessments/clarify";
-import { LEVELS, type Level, type Difficulty } from "../assessments/constants";
+import { LEVELS, type Level, type Difficulty, AI_POLICIES, WORK_PERIOD_DAYS } from "../assessments/constants";
+import { getWorkPeriodPack, listWorkPeriodPacks } from "../assessments/workPeriodPacks";
 import { currentUser, requireAuth, requireRole } from "../middleware/auth";
 import { rateLimit } from "../middleware/rateLimit";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -365,6 +366,179 @@ recruiterAssessmentsRouter.post(
         generationModel: result.version.generationModel,
         aiFallback: draft.aiFallback,
         assembled,
+    });
+  }),
+);
+
+// ---------- Work Period packs (2.5) ----------
+
+const workPeriodCreateSchema = z
+  .object({
+    packId: z.string().min(1).max(64),
+    companyName: z.string().trim().min(2).max(120),
+    aiPolicy: z.enum(AI_POLICIES).optional(),
+  })
+  .strict();
+
+// The packs a recruiter can start from. Summary fields only: never prompts, rubric or private data.
+recruiterAssessmentsRouter.get(
+  "/work-period-packs",
+  asyncHandler(async (_req, res) => {
+    const currentUser = res.locals.user;
+    if (!currentUser || currentUser.role !== "RECRUITER") {
+      res.status(403).json({ error: "Recruiter role required" });
+      return;
+    }
+
+    res.json({
+      packs: listWorkPeriodPacks().map((pack) => ({
+        id: pack.id,
+        jobTitle: pack.jobTitle,
+        title: pack.title,
+        description: pack.description,
+        taskCount: pack.tasks.length,
+        days: WORK_PERIOD_DAYS,
+        totalMinutes: pack.tasks.reduce((sum, task) => sum + task.timeMinutes, 0),
+      })),
+    });
+  }),
+);
+
+// Creates a WORK_PERIOD draft from a pack, as version 1 of a new assessment.
+recruiterAssessmentsRouter.post(
+  "/work-period",
+  asyncHandler(async (req, res) => {
+    const currentUser = res.locals.user;
+    if (!currentUser || currentUser.role !== "RECRUITER") {
+      res.status(403).json({ error: "Recruiter role required" });
+      return;
+    }
+
+    const parsedBody = workPeriodCreateSchema.safeParse(req.body);
+    if (!parsedBody.success) {
+      res.status(400).json({ error: "Invalid request", details: formatZodIssues(parsedBody.error) });
+      return;
+    }
+
+    const pack = getWorkPeriodPack(parsedBody.data.packId);
+    if (!pack) {
+      res.status(404).json({ error: "Unknown work period pack" });
+      return;
+    }
+
+    // Skill weights come from the pack: each skill carries the marks of its tasks, and they total 100.
+    const weightBySlug = new Map<string, number>();
+    for (const task of pack.tasks) {
+      weightBySlug.set(task.skillSlug, (weightBySlug.get(task.skillSlug) ?? 0) + task.marks);
+    }
+    const skillSlugs = [...weightBySlug.keys()];
+    const skills = await prisma.skill.findMany({
+      where: { slug: { in: skillSlugs } },
+      select: { id: true, slug: true },
+    });
+    const missing = skillSlugs.filter((slug) => !skills.some((skill) => skill.slug === slug));
+    if (missing.length > 0) {
+      res.status(409).json({ error: "The skill library is not seeded", missing });
+      return;
+    }
+    const skillIdBySlug = new Map(skills.map((skill) => [skill.slug, skill.id]));
+    const skillIdFor = (slug: string): string => {
+      const id = skillIdBySlug.get(slug);
+      if (!id) throw new Error(`Skill "${slug}" disappeared between validation and save`);
+      return id;
+    };
+
+    const durationMinutes = pack.tasks.reduce((sum, task) => sum + task.timeMinutes, 0);
+    const aiPolicy = parsedBody.data.aiPolicy ?? pack.aiPolicy;
+
+    const result = await prisma.$transaction(async (tx) => {
+      const assessment = await tx.assessment.create({
+        data: {
+          ownerId: currentUser.id,
+          jobTitle: pack.jobTitle,
+          companyName: parsedBody.data.companyName,
+        },
+      });
+
+      const version = await tx.assessmentVersion.create({
+        data: {
+          assessmentId: assessment.id,
+          versionNumber: 1,
+          status: "DRAFT",
+          format: "WORK_PERIOD",
+          requirementsText: `Work Period pack: ${pack.id}`,
+          title: pack.title,
+          description: pack.description,
+          jobContext: pack.jobContext,
+          candidateInstructions: pack.candidateInstructions,
+          targetLevel: pack.targetLevel,
+          difficulty: pack.difficulty,
+          aiPolicy,
+          durationMinutes,
+          generationMethod: "TEMPLATE",
+          generationModel: null,
+          generatedAt: new Date(),
+        },
+      });
+
+      for (const [skillSlug, weight] of weightBySlug) {
+        await tx.assessmentVersionSkill.create({
+          data: {
+            versionId: version.id,
+            skillId: skillIdFor(skillSlug),
+            weight,
+            source: "REQUESTED",
+            selectedSubskills: "[]",
+          },
+        });
+      }
+
+      for (const [position, task] of pack.tasks.entries()) {
+        await tx.assessmentTask.create({
+          data: {
+            versionId: version.id,
+            position,
+            type: task.type,
+            skillId: skillIdFor(task.skillSlug),
+            title: task.title,
+            prompt: task.prompt,
+            marks: task.marks,
+            timeMinutes: task.timeMinutes,
+            dayNumber: task.dayNumber,
+            publicData: JSON.stringify(task.publicData),
+            privateData: JSON.stringify(task.privateData),
+            rubric: {
+              create: task.rubric.map((criterion, index) => ({
+                position: index,
+                name: criterion.name,
+                description: criterion.description,
+                maxMarks: criterion.maxMarks,
+                privateGuidance: criterion.privateGuidance,
+              })),
+            },
+          },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          actorId: currentUser.id,
+          action: "CREATE_WORK_PERIOD",
+          entityType: "Assessment",
+          entityId: assessment.id,
+          metadata: JSON.stringify({ packId: pack.id, versionId: version.id }),
+        },
+      });
+
+      return { assessment, version };
+    });
+
+    res.status(201).json({
+      id: result.assessment.id,
+      versionId: result.version.id,
+      versionNumber: 1,
+      status: "DRAFT",
+      format: "WORK_PERIOD",
     });
   }),
 );
