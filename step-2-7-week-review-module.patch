@@ -1,0 +1,344 @@
+diff --git a/server/src/assessments/workPeriodReview.test.ts b/server/src/assessments/workPeriodReview.test.ts
+new file mode 100644
+index 0000000..a1f802f
+--- /dev/null
++++ b/server/src/assessments/workPeriodReview.test.ts
+@@ -0,0 +1,149 @@
++import { describe, it } from "node:test";
++import assert from "node:assert/strict";
++import { activityByDay, reviewWeek, type ReviewTask } from "./workPeriodReview.js";
++
++const marked = (day: number, id: string, scores: (number | null)[], max = 5): ReviewTask => ({
++  id,
++  dayNumber: day,
++  criteria: scores.map((score) => ({ maxMarks: max, score })),
++});
++
++describe("reviewWeek", () => {
++  it("always returns all five days, even with no tasks or rows", () => {
++    const { days, trend } = reviewWeek([], []);
++    assert.deepEqual(days.map((d) => d.dayNumber), [1, 2, 3, 4, 5]);
++    assert.ok(days.every((d) => d.percent === null && !d.complete && d.criterionCount === 0));
++    assert.equal(trend.status, "NOT_ENOUGH_MARKED_DAYS");
++    assert.equal(trend.markedDays, 0);
++  });
++
++  it("gives a day a percentage only when every criterion is marked (unmarked is not zero)", () => {
++    const { days } = reviewWeek(
++      [marked(1, "t1", [5, 5]), marked(2, "t2", [4, null]), marked(3, "t3", [0, 0])],
++      [],
++    );
++    assert.equal(days[0].percent, 100);
++    assert.equal(days[0].complete, true);
++    assert.equal(days[1].percent, null);
++    assert.equal(days[1].complete, false);
++    assert.equal(days[1].awarded, 4);
++    assert.equal(days[1].scoredCriteria, 1);
++    assert.equal(days[1].criterionCount, 2);
++    assert.equal(days[2].percent, 0, "marked zeros are a real zero");
++  });
++
++  it("sums several tasks on one day and rounds the percentage", () => {
++    const { days } = reviewWeek(
++      [marked(2, "a", [3, 2], 4), marked(2, "b", [1], 4)],
++      [],
++    );
++    // awarded 6 of 12 possible
++    assert.equal(days[1].awarded, 6);
++    assert.equal(days[1].possible, 12);
++    assert.equal(days[1].percent, 50);
++    assert.deepEqual(days[1].taskIds, ["a", "b"]);
++    const odd = reviewWeek([marked(1, "x", [2], 3)], []);
++    assert.equal(odd.days[0].percent, 67);
++  });
++
++  it("does not treat a day with no criteria as complete", () => {
++    const { days } = reviewWeek([{ id: "t", dayNumber: 1, criteria: [] }], []);
++    assert.equal(days[0].complete, false);
++    assert.equal(days[0].percent, null);
++  });
++
++  it("ignores tasks with no valid day", () => {
++    const { days } = reviewWeek(
++      [
++        { id: "none", dayNumber: null, criteria: [{ maxMarks: 5, score: 5 }] },
++        { id: "six", dayNumber: 6, criteria: [{ maxMarks: 5, score: 5 }] },
++        marked(1, "ok", [5]),
++      ],
++      [],
++    );
++    assert.equal(days.reduce((sum, d) => sum + d.criterionCount, 0), 1);
++  });
++
++  it("reports elapsed minutes only when the day was opened and submitted", () => {
++    const opened = new Date("2026-12-15T09:00:00Z");
++    const { days } = reviewWeek(
++      [],
++      [
++        { dayNumber: 1, openedAt: opened, submittedAt: new Date("2026-12-15T10:30:20Z") },
++        { dayNumber: 2, openedAt: opened, submittedAt: null },
++        { dayNumber: 3, openedAt: null, submittedAt: null },
++      ],
++    );
++    assert.equal(days[0].elapsedMinutes, 90);
++    assert.equal(days[0].openedAt, "2026-12-15T09:00:00.000Z");
++    assert.equal(days[1].elapsedMinutes, null);
++    assert.equal(days[2].openedAt, null);
++    assert.equal(days[3].elapsedMinutes, null);
++  });
++
++  it("is not ready with fewer than two completely marked days", () => {
++    const one = reviewWeek([marked(1, "a", [5]), marked(2, "b", [3, null])], []);
++    assert.equal(one.trend.status, "NOT_ENOUGH_MARKED_DAYS");
++    assert.equal(one.trend.markedDays, 1);
++    assert.equal(one.trend.change, null);
++  });
++
++  it("builds the trend from the earliest and latest marked days, skipping unmarked ones", () => {
++    // day 1: 40%, day 2: 60%, day 3 unmarked, day 4: 100%, day 5: 80%
++    const { trend } = reviewWeek(
++      [
++        marked(1, "a", [2], 5),
++        marked(2, "b", [3], 5),
++        marked(3, "c", [null], 5),
++        marked(4, "d", [5], 5),
++        marked(5, "e", [4], 5),
++      ],
++      [],
++    );
++    assert.equal(trend.status, "READY");
++    assert.equal(trend.markedDays, 4);
++    assert.equal(trend.firstPercent, 40);
++    assert.equal(trend.lastPercent, 80);
++    assert.equal(trend.change, 40);
++    assert.equal(trend.best, 100);
++    assert.equal(trend.worst, 40);
++    assert.equal(trend.spread, 60);
++  });
++
++  it("allows a negative change", () => {
++    const { trend } = reviewWeek([marked(1, "a", [5]), marked(5, "b", [2])], []);
++    assert.equal(trend.status, "READY");
++    assert.equal(trend.change, -60);
++  });
++});
++
++describe("activityByDay", () => {
++  const tasks = [
++    { id: "a", dayNumber: 1 },
++    { id: "b", dayNumber: 2 },
++    { id: "c", dayNumber: 2 },
++    { id: "x", dayNumber: null },
++  ];
++
++  it("returns every day with zeroes when there is no activity", () => {
++    const days = activityByDay([], tasks);
++    assert.deepEqual(days.map((d) => d.dayNumber), [1, 2, 3, 4, 5]);
++    assert.ok(days.every((d) => d.saveCount + d.pasteCount + d.pastedChars + d.focusLostCount === 0));
++  });
++
++  it("sums the tasks of a day and ignores tasks without a day or unknown ids", () => {
++    const days = activityByDay(
++      [
++        { taskId: "a", saveCount: 2, pasteCount: 1, pastedChars: 120, focusLostCount: 3 },
++        { taskId: "b", saveCount: 1, pasteCount: 0, pastedChars: 0, focusLostCount: 1 },
++        { taskId: "c", saveCount: 4, pasteCount: 2, pastedChars: 40, focusLostCount: 0 },
++        { taskId: "x", saveCount: 9, pasteCount: 9, pastedChars: 999, focusLostCount: 9 },
++        { taskId: "unknown", saveCount: 9, pasteCount: 9, pastedChars: 999, focusLostCount: 9 },
++      ],
++      tasks,
++    );
++    assert.deepEqual(days[0], { dayNumber: 1, saveCount: 2, pasteCount: 1, pastedChars: 120, focusLostCount: 3 });
++    assert.deepEqual(days[1], { dayNumber: 2, saveCount: 5, pasteCount: 2, pastedChars: 40, focusLostCount: 1 });
++    assert.equal(days[2].saveCount, 0);
++  });
++});
+diff --git a/server/src/assessments/workPeriodReview.ts b/server/src/assessments/workPeriodReview.ts
+new file mode 100644
+index 0000000..f57789a
+--- /dev/null
++++ b/server/src/assessments/workPeriodReview.ts
+@@ -0,0 +1,183 @@
++/**
++ * What a recruiter sees of a finished work week: marks and timing for each day, the day-by-day
++ * trend, and the activity signals grouped by day. Pure functions, no database.
++ *
++ * Two rules keep the numbers honest:
++ *  - A day only gets a percentage once every one of its criteria is marked. Unmarked is
++ *    pending, never zero, so a half-marked day cannot drag the trend down.
++ *  - The trend is descriptive. Each day has different tasks, so the day-to-day change says how
++ *    the marks moved, not how much the candidate improved. Screens must word it that way.
++ */
++
++import { WORK_PERIOD_DAYS } from "./constants";
++
++export type ReviewTask = {
++  id: string;
++  dayNumber: number | null;
++  criteria: { maxMarks: number; score: number | null }[];
++};
++
++export type ReviewDayRow = {
++  dayNumber: number;
++  openedAt: Date | null;
++  submittedAt: Date | null;
++};
++
++/** The per-task signals already produced by summariseActivity. */
++export type ReviewTaskActivity = {
++  taskId: string;
++  saveCount: number;
++  pasteCount: number;
++  pastedChars: number;
++  focusLostCount: number;
++};
++
++export type DayReview = {
++  dayNumber: number;
++  openedAt: string | null;
++  submittedAt: string | null;
++  /** Wall-clock minutes from the day opening to its submission. It includes time away. */
++  elapsedMinutes: number | null;
++  taskIds: string[];
++  awarded: number;
++  possible: number;
++  scoredCriteria: number;
++  criterionCount: number;
++  /** Every criterion of the day is marked. */
++  complete: boolean;
++  /** Whole percentage, only when the day is complete. */
++  percent: number | null;
++};
++
++export type WeekTrend = {
++  status: "READY" | "NOT_ENOUGH_MARKED_DAYS";
++  /** Days that are completely marked. */
++  markedDays: number;
++  /** Percent of the earliest and the latest completely marked day. Null until READY. */
++  firstPercent: number | null;
++  lastPercent: number | null;
++  /** lastPercent minus firstPercent, in percentage points. */
++  change: number | null;
++  best: number | null;
++  worst: number | null;
++  /** best minus worst: how far apart the marked days were. */
++  spread: number | null;
++};
++
++export type WeekReview = { days: DayReview[]; trend: WeekTrend };
++
++export type DayActivity = {
++  dayNumber: number;
++  saveCount: number;
++  pasteCount: number;
++  pastedChars: number;
++  focusLostCount: number;
++};
++
++const MINUTE_MS = 60 * 1000;
++
++function elapsedMinutes(openedAt: Date | null, submittedAt: Date | null): number | null {
++  if (!openedAt || !submittedAt) return null;
++  return Math.max(0, Math.round((submittedAt.getTime() - openedAt.getTime()) / MINUTE_MS));
++}
++
++/** Days 1..WORK_PERIOD_DAYS, always all of them. Tasks without a valid day are left out. */
++export function reviewWeek(tasks: ReviewTask[], dayRows: ReviewDayRow[]): WeekReview {
++  const rowByDay = new Map(dayRows.map((row) => [row.dayNumber, row]));
++
++  const days: DayReview[] = [];
++  for (let dayNumber = 1; dayNumber <= WORK_PERIOD_DAYS; dayNumber += 1) {
++    const dayTasks = tasks.filter((task) => task.dayNumber === dayNumber);
++    let awarded = 0;
++    let possible = 0;
++    let scoredCriteria = 0;
++    let criterionCount = 0;
++
++    for (const task of dayTasks) {
++      for (const criterion of task.criteria) {
++        criterionCount += 1;
++        possible += criterion.maxMarks;
++        if (criterion.score !== null) {
++          scoredCriteria += 1;
++          awarded += criterion.score;
++        }
++      }
++    }
++
++    const complete = criterionCount > 0 && scoredCriteria === criterionCount;
++    const row = rowByDay.get(dayNumber);
++    days.push({
++      dayNumber,
++      openedAt: row?.openedAt ? row.openedAt.toISOString() : null,
++      submittedAt: row?.submittedAt ? row.submittedAt.toISOString() : null,
++      elapsedMinutes: elapsedMinutes(row?.openedAt ?? null, row?.submittedAt ?? null),
++      taskIds: dayTasks.map((task) => task.id),
++      awarded,
++      possible,
++      scoredCriteria,
++      criterionCount,
++      complete,
++      percent: complete && possible > 0 ? Math.round((awarded / possible) * 100) : null,
++    });
++  }
++
++  const marked = days.filter((day): day is DayReview & { percent: number } => day.percent !== null);
++  if (marked.length < 2) {
++    return {
++      days,
++      trend: {
++        status: "NOT_ENOUGH_MARKED_DAYS",
++        markedDays: marked.length,
++        firstPercent: null,
++        lastPercent: null,
++        change: null,
++        best: null,
++        worst: null,
++        spread: null,
++      },
++    };
++  }
++
++  const percents = marked.map((day) => day.percent);
++  const first = marked[0].percent;
++  const last = marked[marked.length - 1].percent;
++  const best = Math.max(...percents);
++  const worst = Math.min(...percents);
++  return {
++    days,
++    trend: {
++      status: "READY",
++      markedDays: marked.length,
++      firstPercent: first,
++      lastPercent: last,
++      change: last - first,
++      best,
++      worst,
++      spread: best - worst,
++    },
++  };
++}
++
++/** Sums the per-task activity into days. Every day is returned, with zeroes when nothing happened. */
++export function activityByDay(
++  taskActivity: ReviewTaskActivity[],
++  tasks: { id: string; dayNumber: number | null }[],
++): DayActivity[] {
++  const dayOfTask = new Map(tasks.map((task) => [task.id, task.dayNumber]));
++  const days: DayActivity[] = [];
++  for (let dayNumber = 1; dayNumber <= WORK_PERIOD_DAYS; dayNumber += 1) {
++    days.push({ dayNumber, saveCount: 0, pasteCount: 0, pastedChars: 0, focusLostCount: 0 });
++  }
++
++  for (const row of taskActivity) {
++    const dayNumber = dayOfTask.get(row.taskId);
++    if (dayNumber === null || dayNumber === undefined) continue;
++    const day = days[dayNumber - 1];
++    if (!day) continue;
++    day.saveCount += row.saveCount;
++    day.pasteCount += row.pasteCount;
++    day.pastedChars += row.pastedChars;
++    day.focusLostCount += row.focusLostCount;
++  }
++  return days;
++}

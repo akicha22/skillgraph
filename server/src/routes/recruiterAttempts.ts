@@ -3,6 +3,7 @@ import { z } from "zod";
 import { formatZodIssues } from "../auth/schemas";
 import { summariseActivity } from "../assessments/attemptActivity";
 import { buildFollowUpQuestions } from "../assessments/followUps";
+import { activityByDay, reviewWeek } from "../assessments/workPeriodReview";
 import { prisma } from "../db";
 import { currentUser, requireAuth, requireRole } from "../middleware/auth";
 import { asyncHandler } from "../utils/asyncHandler";
@@ -47,11 +48,16 @@ const submissionQuery = (attemptId: string, ownerId: string) =>
       criterionScores: { select: { criterionId: true, marks: true } },
       // The candidate's written answers to the follow-up questions, if they have written any.
       followUps: { select: { criterionId: true, answer: true, updatedAt: true } },
+      days: {
+        orderBy: { dayNumber: "asc" },
+        select: { dayNumber: true, openedAt: true, submittedAt: true },
+      },
       version: {
         select: {
           id: true,
           versionNumber: true,
           title: true,
+          format: true,
           durationMinutes: true,
           difficulty: true,
           targetLevel: true,
@@ -69,6 +75,7 @@ const submissionQuery = (attemptId: string, ownerId: string) =>
               title: true,
               prompt: true,
               marks: true,
+              dayNumber: true,
               publicData: true,
               privateData: true,
               skill: { select: { id: true, name: true } },
@@ -180,6 +187,7 @@ function serializeSubmission(attempt: SubmissionRecord) {
       title: task.title,
       prompt: task.prompt,
       marks: task.marks,
+      dayNumber: task.dayNumber,
       skillId: task.skill.id,
       skillName: task.skill.name,
       answerKey: answerKeyOf(task.privateData),
@@ -213,11 +221,28 @@ function serializeSubmission(attempt: SubmissionRecord) {
     };
   });
 
+  // The day-by-day review of a work week; an exam has no days to review.
+  const week =
+    attempt.version.format === "WORK_PERIOD"
+      ? reviewWeek(
+          attempt.version.tasks.map((task) => ({
+            id: task.id,
+            dayNumber: task.dayNumber,
+            criteria: task.rubric.map((criterion) => ({
+              maxMarks: criterion.maxMarks,
+              score: scoreByCriterion.get(criterion.id) ?? null,
+            })),
+          })),
+          attempt.days,
+        )
+      : null;
+
   return {
     id: attempt.id,
     status: attempt.status,
     startedAt: attempt.startedAt,
     submittedAt: attempt.submittedAt,
+    format: attempt.version.format,
     candidate: attempt.candidate,
     assessment: {
       assessmentId: attempt.version.assessment.id,
@@ -251,6 +276,7 @@ function serializeSubmission(attempt: SubmissionRecord) {
     })),
     followUpQuestions,
     tasks,
+    week,
   };
 }
 
@@ -579,11 +605,16 @@ recruiterAttemptsRouter.get(
           orderBy: { occurredAt: "asc" },
           select: { type: true, taskId: true, occurredAt: true, metadata: true },
         },
+        days: {
+          orderBy: { dayNumber: "asc" },
+          select: { dayNumber: true, openedAt: true, submittedAt: true },
+        },
         version: {
           select: {
+            format: true,
             tasks: {
               orderBy: { position: "asc" },
-              select: { id: true, position: true, title: true },
+              select: { id: true, position: true, title: true, dayNumber: true },
             },
           },
         },
@@ -594,7 +625,21 @@ recruiterAttemptsRouter.get(
       return;
     }
 
-    res.json(summariseActivity(attempt.events, attempt.version.tasks));
+    const summary = summariseActivity(attempt.events, attempt.version.tasks);
+    const days =
+      attempt.version.format === "WORK_PERIOD"
+        ? activityByDay(
+            summary.tasks.map((task) => ({
+              taskId: task.taskId,
+              saveCount: task.saveCount,
+              pasteCount: task.pasteCount,
+              pastedChars: task.pastedChars,
+              focusLostCount: task.focusLostCount,
+            })),
+            attempt.version.tasks,
+          )
+        : [];
+    res.json({ ...summary, days });
   }),
 );
 
